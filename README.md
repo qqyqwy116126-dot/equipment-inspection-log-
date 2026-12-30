@@ -98,7 +98,7 @@ python web.py --port 8080
 python -m unittest
 ```
 
-测试会使用临时目录里的 `records.csv`，不会改你平时用的记录文件。GitHub Actions 会在 Ubuntu 上用 Python 3.9 和 3.12 自动跑同一套测试。
+测试会使用临时目录里的 `records.csv`，不会改你平时用的记录文件。GitHub Actions 会用 Python 3.9 和 3.12 自动跑同一套测试。Python 3.9 在 Ubuntu 24.04 上运行，因为当前的 `ubuntu-latest`（Ubuntu 26.04）没有 3.9 安装包。
 
 ## 文件
 
