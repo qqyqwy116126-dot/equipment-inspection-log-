@@ -14,12 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from app import (
-    DATA_FILE,
     FIELDS,
+    compute_stats,
+    filter_records,
     find_record,
     load_records,
     next_id,
     parse_day,
+    resolve_data_file,
     save_records,
     sorted_records,
 )
@@ -186,11 +188,45 @@ tr.abnormal { background: var(--warn-bg); }
 .record-actions a { margin-right: 8px; }
 .empty { color: var(--muted); padding: 12px 0; }
 footer { color: var(--muted); font-size: 0.9rem; padding-top: 0; }
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  min-height: 44px;
+}
+.check-row label { margin: 0; font-weight: 600; }
+input[type="checkbox"] {
+  width: 22px;
+  height: 22px;
+}
+.bar-track {
+  background: #e4e7eb;
+  border-radius: 999px;
+  height: 10px;
+  min-width: 72px;
+  overflow: hidden;
+}
+.bar-fill {
+  background: var(--accent);
+  height: 10px;
+  border-radius: 999px;
+}
+.bar-fill.bad { background: #c2410c; }
+.stats-wrap { overflow-x: auto; }
+.stats-table { min-width: 480px; }
+.stats-table .num { white-space: nowrap; }
+.stats-table th:first-child,
+.stats-table td:first-child { white-space: nowrap; }
+.stats-cards { display: none; }
 @media (max-width: 720px) {
   header, main, footer { padding: 12px; }
   h1 { font-size: 1.25rem; }
   .table-wrap { display: none; }
   .cards-mobile { display: block; }
+  .stats-device-wrap { display: none; }
+  .stats-cards { display: block; }
+  .stats-table { min-width: 0; }
 }
 """
 
@@ -206,13 +242,55 @@ def first(form, key, default=""):
     return values[0]
 
 
-def query_string(name="", day=""):
+def query_string(name="", day="", date_from="", date_to="", abnormal_only=False):
     params = {}
     if name:
         params["name"] = name
     if day:
         params["day"] = day
+    if date_from:
+        params["from"] = date_from
+    if date_to:
+        params["to"] = date_to
+    if abnormal_only:
+        params["abnormal"] = "1"
     return ("?" + urlencode(params)) if params else ""
+
+
+def parse_filters(query):
+    name = first(query, "name").strip()
+    day = first(query, "day").strip()
+    date_from = first(query, "from").strip()
+    date_to = first(query, "to").strip()
+    abnormal_raw = first(query, "abnormal").strip().lower()
+    abnormal_only = abnormal_raw in ("1", "on", "true", "yes", "异常")
+    errors = []
+    if day and not parse_day(day):
+        errors.append("筛选日期必须写成 2026-12-30 这样的格式。")
+    if date_from and not parse_day(date_from):
+        errors.append("开始日期必须写成 2026-12-30 这样的格式。")
+    if date_to and not parse_day(date_to):
+        errors.append("结束日期必须写成 2026-12-30 这样的格式。")
+    if date_from and date_to and parse_day(date_from) and parse_day(date_to) and date_from > date_to:
+        errors.append("开始日期不能晚于结束日期。")
+    return {
+        "name": name,
+        "day": day,
+        "date_from": date_from,
+        "date_to": date_to,
+        "abnormal_only": abnormal_only,
+        "errors": errors,
+    }
+
+
+def has_filters(filters):
+    return bool(
+        filters.get("name")
+        or filters.get("day")
+        or filters.get("date_from")
+        or filters.get("date_to")
+        or filters.get("abnormal_only")
+    )
 
 
 def page(title, body, notice=""):
@@ -231,6 +309,7 @@ def page(title, body, notice=""):
     <p class="muted">在手机或电脑浏览器里查看和登记日常点检。</p>
     <nav>
       <a href="/">查看记录</a>
+      <a href="/stats">统计</a>
       <a href="/add">新增记录</a>
       <a href="/export">下载表格</a>
     </nav>
@@ -256,15 +335,6 @@ def status_tag(status):
     if status == "异常":
         return '<span class="tag tag-bad">异常</span>'
     return f'<span class="tag tag-ok">{e(status or "正常")}</span>'
-
-
-def filter_records(records, name="", day=""):
-    rows = records
-    if name:
-        rows = [row for row in rows if name in row.get("设备名称", "")]
-    if day:
-        rows = [row for row in rows if row.get("点检日期") == day]
-    return sorted_records(rows)
 
 
 def validate_record(form, default_day=None):
@@ -342,16 +412,35 @@ def record_form(action, data, errors, submit_label, number=""):
     """
 
 
-def list_page(records, name="", day="", filter_errors=None, notice=""):
-    rows = filter_records(records, name=name, day=day) if not filter_errors else []
+def list_page(records, name="", day="", date_from="", date_to="", abnormal_only=False, filter_errors=None, notice=""):
+    filters = {
+        "name": name,
+        "day": day,
+        "date_from": date_from,
+        "date_to": date_to,
+        "abnormal_only": abnormal_only,
+    }
+    rows = (
+        filter_records(
+            records,
+            name=name,
+            day=day,
+            date_from=date_from,
+            date_to=date_to,
+            abnormal_only=abnormal_only,
+        )
+        if not filter_errors
+        else []
+    )
     total = len(rows)
     abnormal = sum(1 for row in rows if row.get("是否正常") == "异常")
-    export_href = "/export" + query_string(name, day)
+    export_href = "/export" + query_string(name, day, date_from, date_to, abnormal_only)
+    checked = " checked" if abnormal_only else ""
 
     if filter_errors:
         table_html = '<p class="empty">请先改正筛选条件。</p>'
     elif not rows:
-        if name or day:
+        if has_filters(filters):
             table_html = '<p class="empty">没有符合条件的记录。</p>'
         else:
             table_html = '<p class="empty">还没有记录。可以先新增一条，或确认 records.csv 是否已经生成。</p>'
@@ -414,6 +503,18 @@ def list_page(records, name="", day="", filter_errors=None, notice=""):
             <label for="day">点检日期</label>
             <input id="day" name="day" type="date" value="{e(day)}">
           </div>
+          <div>
+            <label for="from">开始日期</label>
+            <input id="from" name="from" type="date" value="{e(date_from)}">
+          </div>
+          <div>
+            <label for="to">结束日期</label>
+            <input id="to" name="to" type="date" value="{e(date_to)}">
+          </div>
+        </div>
+        <div class="check-row">
+          <input id="abnormal" name="abnormal" type="checkbox" value="1"{checked}>
+          <label for="abnormal">只看异常</label>
         </div>
         <div class="actions">
           <button class="primary" type="submit">筛选</button>
@@ -472,6 +573,111 @@ def not_found_page(message):
     return page("没有找到", body)
 
 
+def bar_html(count, maximum, abnormal=False):
+    width = 0 if maximum <= 0 else int(round(100.0 * count / maximum))
+    css = "bar-fill bad" if abnormal else "bar-fill"
+    return (
+        f'<div class="bar-track" title="{e(count)}">'
+        f'<div class="{css}" style="width:{width}%"></div>'
+        f"</div>"
+    )
+
+
+def stats_page(records, notice=""):
+    stats = compute_stats(records)
+    if not records:
+        body = """
+    <section class="card">
+      <h2>统计</h2>
+      <p class="empty">还没有记录，暂时不能统计。</p>
+    </section>
+        """
+        return page("统计", body, notice=notice)
+
+    max_device = max((row["总数"] for row in stats["devices"]), default=0)
+    max_month = max((row["总数"] for row in stats["months"]), default=0)
+
+    device_rows = []
+    device_cards = []
+    latest_rows = []
+    for row in stats["devices"]:
+        device_rows.append(
+            "<tr>"
+            f"<td>{e(row['设备名称'])}</td>"
+            f"<td class=\"num\">{row['总数']}</td>"
+            f"<td>{bar_html(row['总数'], max_device)}</td>"
+            f"<td class=\"num\">{row['异常']}</td>"
+            f"<td>{bar_html(row['异常'], max_device, abnormal=True)}</td>"
+            f"<td>{e(row['最近日期'] or '（无）')}</td>"
+            "</tr>"
+        )
+        device_cards.append(
+            '<article class="record-card">'
+            f"<h3>{e(row['设备名称'])}</h3>"
+            f"<p>总数 {row['总数']}　异常 {row['异常']}</p>"
+            f"<p>最近日期：{e(row['最近日期'] or '（无）')}</p>"
+            f"<p>总数对比</p>{bar_html(row['总数'], max_device)}"
+            f"<p>异常对比</p>{bar_html(row['异常'], max_device, abnormal=True)}"
+            "</article>"
+        )
+        latest_rows.append(
+            "<tr>"
+            f"<td>{e(row['设备名称'])}</td>"
+            f"<td>{e(row['最近日期'] or '（无）')}</td>"
+            "</tr>"
+        )
+
+    month_rows = []
+    for row in stats["months"]:
+        month_rows.append(
+            "<tr>"
+            f"<td>{e(row['月份'])}</td>"
+            f"<td class=\"num\">{row['总数']}</td>"
+            f"<td>{bar_html(row['总数'], max_month)}</td>"
+            f"<td class=\"num\">{row['异常']}</td>"
+            f"<td>{bar_html(row['异常'], max_month, abnormal=True)}</td>"
+            "</tr>"
+        )
+
+    body = f"""
+    <section class="card">
+      <h2>统计</h2>
+      <div class="stats">
+        <div class="stat"><span class="muted">全部条数</span><strong>{stats['总数']}</strong></div>
+        <div class="stat"><span class="muted">异常条数</span><strong>{stats['异常']}</strong></div>
+      </div>
+      <p class="muted">柱条长度按当前最大次数计算，方便对比。</p>
+    </section>
+    <section class="card">
+      <h2>按设备</h2>
+      <div class="stats-cards">{''.join(device_cards)}</div>
+      <div class="stats-wrap stats-device-wrap"><table class="stats-table">
+        <thead><tr>
+          <th>设备名称</th><th>总数</th><th>总数对比</th><th>异常</th><th>异常对比</th><th>最近日期</th>
+        </tr></thead>
+        <tbody>{''.join(device_rows)}</tbody>
+      </table></div>
+    </section>
+    <section class="card">
+      <h2>按月份</h2>
+      <div class="stats-wrap"><table class="stats-table">
+        <thead><tr>
+          <th>月份</th><th>总数</th><th>总数对比</th><th>异常</th><th>异常对比</th>
+        </tr></thead>
+        <tbody>{''.join(month_rows)}</tbody>
+      </table></div>
+    </section>
+    <section class="card">
+      <h2>各设备最近一次点检</h2>
+      <div class="stats-wrap"><table class="stats-table">
+        <thead><tr><th>设备名称</th><th>最近日期</th></tr></thead>
+        <tbody>{''.join(latest_rows)}</tbody>
+      </table></div>
+    </section>
+    """
+    return page("统计", body, notice=notice)
+
+
 def csv_bytes(records):
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=FIELDS)
@@ -527,6 +733,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/":
             self.handle_list(query)
+        elif path == "/stats":
+            self.handle_stats()
         elif path == "/add":
             self.send_html(page("新增记录", record_form("/add", {"点检日期": date.today().isoformat(), "是否正常": "正常"}, [], "保存记录")))
         elif path == "/edit":
@@ -552,15 +760,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(not_found_page("没有这个页面。"), status=404)
 
     def handle_list(self, query):
-        name = first(query, "name").strip()
-        day = first(query, "day").strip()
+        filters = parse_filters(query)
         notice = first(query, "msg").strip()
-        errors = []
-        if day and not parse_day(day):
-            errors.append("筛选日期必须写成 2026-12-30 这样的格式。")
         with LOCK:
             records = load_records()
-        self.send_html(list_page(records, name=name, day=day, filter_errors=errors, notice=notice))
+        self.send_html(
+            list_page(
+                records,
+                name=filters["name"],
+                day=filters["day"],
+                date_from=filters["date_from"],
+                date_to=filters["date_to"],
+                abnormal_only=filters["abnormal_only"],
+                filter_errors=filters["errors"],
+                notice=notice,
+            )
+        )
+
+    def handle_stats(self):
+        with LOCK:
+            records = load_records()
+        self.send_html(stats_page(records))
 
     def handle_edit_form(self, number):
         if not number:
@@ -635,14 +855,33 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect("/?" + urlencode({"msg": "已删除记录。"}))
 
     def handle_export(self, query):
-        name = first(query, "name").strip()
-        day = first(query, "day").strip()
-        if day and not parse_day(day):
-            self.send_html(list_page([], name=name, day=day, filter_errors=["筛选日期必须写成 2026-12-30 这样的格式。"]), status=400)
+        filters = parse_filters(query)
+        if filters["errors"]:
+            self.send_html(
+                list_page(
+                    [],
+                    name=filters["name"],
+                    day=filters["day"],
+                    date_from=filters["date_from"],
+                    date_to=filters["date_to"],
+                    abnormal_only=filters["abnormal_only"],
+                    filter_errors=filters["errors"],
+                ),
+                status=400,
+            )
             return
         with LOCK:
             records = load_records()
-        payload = csv_bytes(filter_records(records, name=name, day=day))
+        payload = csv_bytes(
+            filter_records(
+                records,
+                name=filters["name"],
+                day=filters["day"],
+                date_from=filters["date_from"],
+                date_to=filters["date_to"],
+                abnormal_only=filters["abnormal_only"],
+            )
+        )
         filename = "records.csv"
         self.send_response(200)
         self.send_header("Content-Type", "text/csv; charset=utf-8")
@@ -663,7 +902,7 @@ def main(argv=None):
     if args.port < 1 or args.port > 65535:
         print("端口必须在 1 到 65535 之间。")
         return 1
-    if not os.path.exists(DATA_FILE):
+    if not os.path.exists(resolve_data_file()):
         print("还没有 records.csv，打开网页后可以先新增记录。")
     server = ThreadingHTTPServer((HOST, args.port), Handler)
     local = f"http://127.0.0.1:{args.port}"

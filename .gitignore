@@ -1,3 +1,6 @@
 records.csv
 export*.csv
 __pycache__/
+*.pyc
+.Python
+

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""设备点检记录：登记、查看、按日期或设备查找、修改、删除和导出日常维护记录。"""
+"""设备点检记录：登记、查看、按日期或设备查找、修改、删除、统计和导出日常维护记录。"""
 
 import csv
 import os
@@ -9,10 +9,20 @@ DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "records.cs
 FIELDS = ["编号", "设备名称", "点检日期", "是否正常", "维护内容", "异常现象", "处理结果"]
 
 
-def load_records():
-    if not os.path.exists(DATA_FILE):
+def resolve_data_file(path=None):
+    if path:
+        return path
+    env_path = os.environ.get("INSPECTION_RECORDS", "").strip()
+    if env_path:
+        return env_path
+    return DATA_FILE
+
+
+def load_records(path=None):
+    data_file = resolve_data_file(path)
+    if not os.path.exists(data_file):
         return []
-    with open(DATA_FILE, newline="", encoding="utf-8-sig") as f:
+    with open(data_file, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     records = []
     for i, row in enumerate(rows, start=1):
@@ -23,8 +33,9 @@ def load_records():
     return records
 
 
-def save_records(records):
-    with open(DATA_FILE, "w", newline="", encoding="utf-8-sig") as f:
+def save_records(records, path=None):
+    data_file = resolve_data_file(path)
+    with open(data_file, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         writer.writeheader()
         writer.writerows(records)
@@ -38,7 +49,7 @@ def ask(prompt, default=""):
 def parse_day(text):
     try:
         return datetime.strptime(text, "%Y-%m-%d").date().isoformat()
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 
@@ -123,6 +134,54 @@ def sorted_records(records):
     return sorted(records, key=key)
 
 
+def filter_records(records, name="", day="", date_from="", date_to="", abnormal_only=False):
+    rows = records
+    if name:
+        rows = [row for row in rows if name in row.get("设备名称", "")]
+    if day:
+        rows = [row for row in rows if row.get("点检日期") == day]
+    if date_from:
+        rows = [row for row in rows if row.get("点检日期", "") >= date_from]
+    if date_to:
+        rows = [row for row in rows if row.get("点检日期", "") <= date_to]
+    if abnormal_only:
+        rows = [row for row in rows if row.get("是否正常") == "异常"]
+    return sorted_records(rows)
+
+
+def compute_stats(records):
+    devices = {}
+    months = {}
+    abnormal_total = 0
+    for row in records:
+        name = row.get("设备名称") or "（未填写）"
+        day = row.get("点检日期") or ""
+        is_abnormal = row.get("是否正常") == "异常"
+        if is_abnormal:
+            abnormal_total += 1
+
+        device = devices.setdefault(name, {"设备名称": name, "总数": 0, "异常": 0, "最近日期": ""})
+        device["总数"] += 1
+        if is_abnormal:
+            device["异常"] += 1
+        parsed = parse_day(day) if day else None
+        if parsed and (not device["最近日期"] or parsed > device["最近日期"]):
+            device["最近日期"] = parsed
+
+        month_key = parsed[:7] if parsed else "（日期无效）"
+        month = months.setdefault(month_key, {"月份": month_key, "总数": 0, "异常": 0})
+        month["总数"] += 1
+        if is_abnormal:
+            month["异常"] += 1
+
+    return {
+        "总数": len(records),
+        "异常": abnormal_total,
+        "devices": sorted(devices.values(), key=lambda item: item["设备名称"]),
+        "months": sorted(months.values(), key=lambda item: item["月份"]),
+    }
+
+
 def show_records(records):
     rows = sorted_records(records)
     if not rows:
@@ -135,18 +194,45 @@ def show_records(records):
     print(f"共 {len(rows)} 条，其中异常 {abnormal} 条。")
 
 
+def show_abnormal(records):
+    print("只看异常记录：")
+    show_records(filter_records(records, abnormal_only=True))
+
+
+def show_stats(records):
+    stats = compute_stats(records)
+    if not records:
+        print("没有记录。")
+        return
+    print(f"共 {stats['总数']} 条，其中异常 {stats['异常']} 条。")
+    print()
+    print("按设备统计")
+    print("设备名称 | 总数 | 异常 | 最近日期")
+    for row in stats["devices"]:
+        print(f"{row['设备名称']} | {row['总数']} | {row['异常']} | {row['最近日期'] or '（无）'}")
+    print()
+    print("按月份统计")
+    print("月份 | 总数 | 异常")
+    for row in stats["months"]:
+        print(f"{row['月份']} | {row['总数']} | {row['异常']}")
+    print()
+    print("各设备最近一次点检")
+    for row in stats["devices"]:
+        print(f"{row['设备名称']}：{row['最近日期'] or '（无）'}")
+
+
 def find_by_name(records):
     keyword = ask("设备名称包含：")
     if not keyword:
         print("没有输入设备名称。")
         return
-    show_records([row for row in records if keyword in row.get("设备名称", "")])
+    show_records(filter_records(records, name=keyword))
 
 
 def find_by_day(records):
     today = date.today().isoformat()
     day = ask_day(f"要查哪一天（直接回车用今天 {today}）：", today)
-    matched = [row for row in records if row.get("点检日期") == day]
+    matched = filter_records(records, day=day)
     print(f"{day} 的记录：")
     show_records(matched)
 
@@ -205,7 +291,8 @@ def export_records(records):
     target = ask("导出文件名（直接回车用 export.csv）：", "export.csv")
     if not target.lower().endswith(".csv"):
         target += ".csv"
-    path = target if os.path.isabs(target) else os.path.join(os.path.dirname(DATA_FILE), target)
+    data_file = resolve_data_file()
+    path = target if os.path.isabs(target) else os.path.join(os.path.dirname(os.path.abspath(data_file)), target)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         writer.writeheader()
@@ -220,32 +307,38 @@ def main():
         print("设备点检记录")
         print("1. 新增记录")
         print("2. 查看全部")
-        print("3. 按设备名称查找")
-        print("4. 按日期查找")
-        print("5. 修改记录")
-        print("6. 删除记录")
-        print("7. 导出表格")
-        print("8. 退出")
+        print("3. 只看异常")
+        print("4. 按设备名称查找")
+        print("5. 按日期查找")
+        print("6. 修改记录")
+        print("7. 删除记录")
+        print("8. 导出表格")
+        print("9. 统计")
+        print("10. 退出")
         choice = input("请选择：").strip()
         if choice == "1":
             add_record(records)
         elif choice == "2":
             show_records(records)
         elif choice == "3":
-            find_by_name(records)
+            show_abnormal(records)
         elif choice == "4":
-            find_by_day(records)
+            find_by_name(records)
         elif choice == "5":
-            edit_record(records)
+            find_by_day(records)
         elif choice == "6":
-            delete_record(records)
+            edit_record(records)
         elif choice == "7":
-            export_records(records)
+            delete_record(records)
         elif choice == "8":
+            export_records(records)
+        elif choice == "9":
+            show_stats(records)
+        elif choice == "10":
             print("已退出。")
             break
         else:
-            print("请输入 1 到 8。")
+            print("请输入 1 到 10。")
 
 
 if __name__ == "__main__":
